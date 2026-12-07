@@ -16,6 +16,10 @@ import uuid
 
 from flask import Flask, jsonify, render_template, request
 
+import drill
+from drill import (DrillConflictError, DrillError, DrillFullError,
+                   DrillValidationError)
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", os.path.join(BASE_DIR, "data"))
 SRC_DIR = os.path.join(DATA_DIR, "source")
@@ -56,6 +60,11 @@ def _connect(path):
     conn = sqlite3.connect(path, timeout=30)
     conn.execute("PRAGMA busy_timeout=30000")
     return conn
+
+
+def _connect_source():
+    """源库连接统一走演练模块：自动应用当前页限（连接级 pragma）。"""
+    return drill.connect_source(apply_limit=True)
 
 
 def _fsize(path):
@@ -114,16 +123,11 @@ def _seed(conn):
 def _init_source():
     os.makedirs(SRC_DIR, exist_ok=True)
     os.makedirs(EXP_ROOT, exist_ok=True)
-    conn = _connect(SRC_DB)
+    # 演练模块负责建源库表（含投递去重表 delivered_ids）并从盘上恢复页限
+    drill.init(src_db=SRC_DB,
+               drill_db=os.path.join(DATA_DIR, "drill", "drill.db"))
+    conn = _connect_source()
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS alarms("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
-            "device_id TEXT NOT NULL,"
-            "ts INTEGER NOT NULL,"
-            "level TEXT NOT NULL,"
-            "message TEXT NOT NULL)")
         if conn.execute("SELECT COUNT(*) FROM alarms").fetchone()[0] == 0:
             _seed(conn)
         conn.commit()
@@ -132,35 +136,50 @@ def _init_source():
 
 
 def _appender():
-    """后台线程：源库照常追加告警（暂停期间也在写）。
+    """后台线程：源库照常追加告警（暂停期间也在写），同样受页限约束。
 
     持有长连接写入，WAL 随追加持续累积，便于演示手动 WAL 截断。
+    撞 SQLITE_FULL 时该轮不写入、计数并保留连接，下轮重试（页限放宽后自愈）；
+    其它错误则关闭连接重建。长连接每轮重新应用页限，以跟进值班员的调整。
     """
     n = 0
     conn = None
     while True:
+        blocked = False
         try:
             if conn is None:
-                conn = _connect(SRC_DB)
+                conn = _connect_source()
+            limit = drill.current_max_pages()
+            conn.execute(
+                f"PRAGMA max_page_count={limit if limit else 1073741823}")
             conn.execute(
                 "INSERT INTO alarms(device_id,ts,level,message) "
                 "VALUES(?,?,?,?)",
                 (f"dev-{n % 50:03d}", int(time.time()),
                  LEVELS[n % 3], f"live-{n}"))
             conn.commit()
-        except sqlite3.Error:
-            try:
-                if conn is not None:
-                    conn.close()
-            except sqlite3.Error:
-                pass
-            conn = None
+        except sqlite3.OperationalError as e:
+            if _is_full_error(e):
+                # 写满：本轮自动追加被挡住，连接仍可用，下轮重试
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                blocked = True
+            else:
+                try:
+                    if conn is not None:
+                        conn.close()
+                except sqlite3.Error:
+                    pass
+                conn = None
+        drill.note_append(blocked)
         n += 1
         time.sleep(APPEND_INTERVAL)
 
 
 def _source_stats():
-    conn = _connect(SRC_DB)
+    conn = _connect_source()
     try:
         cnt = conn.execute("SELECT COUNT(*) FROM alarms").fetchone()[0]
         jm = conn.execute("PRAGMA journal_mode").fetchone()[0]
@@ -168,8 +187,12 @@ def _source_stats():
         ps = conn.execute("PRAGMA page_size").fetchone()[0]
     finally:
         conn.close()
+    max_pages = drill.current_max_pages()
     return {"alarms": cnt, "journal_mode": jm, "page_count": pc,
-            "page_size": ps, "db_bytes": _fsize(SRC_DB),
+            "page_size": ps, "max_pages": max_pages,
+            "max_pages_unlimited": max_pages == 0,
+            "pages_remaining": (max_pages - pc) if max_pages else None,
+            "db_bytes": _fsize(SRC_DB),
             "wal_bytes": _wal_size(), "time": int(time.time())}
 
 
@@ -347,7 +370,7 @@ def _run_experiment(exp):
         os.makedirs(exp["dir"], exist_ok=True)
         # 开场快照：backup API 保证基准与各组从同一已提交数据起步
         snap = os.path.join(exp["dir"], "snapshot.db")
-        src = _connect(SRC_DB)
+        src = _connect_source()
         dst = _connect(snap)
         try:
             src.backup(dst)
@@ -398,7 +421,7 @@ def api_checkpoint():
     因此帧数以同连接上前置的 PASSIVE 探测为准。
     """
     before = _wal_size()
-    conn = _connect(SRC_DB)
+    conn = _connect_source()
     try:
         p_busy, p_log, p_ckpt = conn.execute(
             "PRAGMA wal_checkpoint(PASSIVE)").fetchone()
@@ -487,6 +510,50 @@ def api_resume():
             EXP["pause_requested"] = False
             return jsonify({"ok": True})
     return jsonify({"ok": False, "error": "无进行中的试验"}), 409
+
+
+# ------------------------------------------------ 源库写满恢复演练接口
+
+@app.route("/api/drill")
+def api_drill():
+    return jsonify(drill.status())
+
+
+@app.route("/api/drill/max_pages", methods=["POST"])
+def api_drill_set_max_pages():
+    """设置源库页限（0=不限），持久化并即时对后续写连接生效。"""
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        result = drill.set_max_pages(data.get("max_pages"))
+    except DrillValidationError as e:
+        return jsonify({"ok": False, "error": str(e)}), e.http_status
+    return jsonify({"ok": True, **result})
+
+
+@app.route("/api/drill/deliver", methods=["POST"])
+def api_drill_deliver():
+    """网页投递告警：写满（SQLITE_FULL）整条留作待补，新待补排末尾。
+
+    同号同内容重投返回原投递当前状态（200/202），同号异内容 409 冲突。
+    """
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        status_code, rec = drill.deliver(
+            data.get("delivery_id"), data.get("device_id"),
+            data.get("level"), data.get("message"))
+    except DrillError as e:
+        return jsonify({"ok": False, "error": str(e)}), e.http_status
+    return jsonify({"ok": True, "http_status": status_code,
+                    "stored": status_code == 200,
+                    "pending": status_code == 202,
+                    "delivery": rec}), status_code
+
+
+@app.route("/api/drill/replay", methods=["POST"])
+def api_drill_replay():
+    """放宽页限后按受理顺序补写；队首仍写不进即停止，余下继续待补。"""
+    result = drill.replay()
+    return jsonify(result), (200 if result.get("ok") else 409)
 
 
 # ---------------------------------------------------------------- 启动

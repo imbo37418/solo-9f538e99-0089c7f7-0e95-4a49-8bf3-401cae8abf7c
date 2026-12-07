@@ -27,6 +27,20 @@
   button:disabled { opacity: .45; cursor: not-allowed; }
   input[type=number] { width: 90px; padding: 3px 6px; border: 1px solid var(--bd);
                        border-radius: 6px; font-family: ui-monospace, monospace; }
+  input[type=text], select, textarea { padding: 4px 7px; border: 1px solid var(--bd);
+                       border-radius: 6px; font-size: 13px; font-family: inherit; }
+  input[type=text] { width: 170px; }
+  textarea { width: 340px; resize: vertical; }
+  select { width: 110px; }
+  .b-pending { background: var(--pause); }
+  .b-stored { background: var(--ok); }
+  .row-tags { display:flex; gap:16px; flex-wrap:wrap; margin:6px 0; }
+  #drill-msg { margin-top: 8px; padding: 7px 10px; border-radius: 6px;
+               border: 1px solid var(--bd); background: #f6f8fa; display: none;
+               white-space: pre-wrap; }
+  #drill-msg.err { border-color: var(--bad); background: #fff8f8; color: var(--bad); }
+  #drill-msg.ok { border-color: #b7dfc0; background: #f2fbf4; color: var(--ok); }
+  #drill-msg.warn { border-color: #d4a72c; background: #fffbe6; color: #8a6d00; }
   label { user-select: none; }
   table { border-collapse: collapse; width: 100%; margin-top: 6px; }
   th, td { border: 1px solid var(--bd); padding: 4px 8px; text-align: left;
@@ -65,6 +79,50 @@
     <span class="muted" style="font-size:12px">返回 SQLite 原始状态 (busy, log, checkpointed)</span>
   </div>
   <div id="cp-result" class="mono"></div>
+</section>
+
+<section>
+  <h2>源库写满恢复演练
+    <span class="muted" style="font-weight:normal;font-size:12px">（页限持久化 · 写满留待补 · 放宽后按序补写）</span>
+  </h2>
+
+  <h3>① 源库页限（PRAGMA max_page_count，0 = 不限）</h3>
+  <div class="grid">
+    <label>最大页数 <input type="number" id="drill-limit" min="0" value="0"></label>
+    <button class="primary" id="btn-drill-limit">设置页限</button>
+    <span id="drill-limit-info" class="stat muted">加载中…</span>
+  </div>
+  <div class="hint">页限对所有源库写连接生效（含后台自动追加）；低于当前页数会被 SQLite 钳制，故页面直接拒绝。
+    页限与待补告警均落盘，重启后仍在。</div>
+
+  <h3>② 投递告警</h3>
+  <div class="grid">
+    <label>投递号 <input type="text" id="dlv-id" placeholder="如 D-1001"></label>
+    <label>设备号 <input type="text" id="dlv-device" placeholder="如 dev-007"></label>
+    <label>级别
+      <select id="dlv-level">
+        <option>INFO</option><option>WARN</option><option selected>CRITICAL</option>
+      </select>
+    </label>
+  </div>
+  <div class="grid" style="margin-top:8px">
+    <label style="display:flex;align-items:flex-start">正文
+      <textarea id="dlv-message" rows="2" placeholder="告警正文"></textarea>
+    </label>
+  </div>
+  <div class="grid" style="margin-top:8px">
+    <button class="primary" id="btn-drill-deliver">发送告警</button>
+    <button id="btn-drill-replay">补写待补（按受理顺序）</button>
+  </div>
+  <div id="drill-msg"></div>
+
+  <h3>③ 待补队列 <span id="drill-pending-count" class="badge b-pending">0</span>
+    <span class="muted" style="font-weight:normal;font-size:12px">写满的整条告警留此，新待补排末尾；补写从队首开始，队首仍写不进即停止</span>
+  </h3>
+  <div id="drill-pending" class="muted">无待补</div>
+
+  <h3>④ 最近投递（最多 100 条，含已入库/待补状态）</h3>
+  <div id="drill-recent" class="muted">暂无投递</div>
 </section>
 
 <section>
@@ -114,11 +172,13 @@ let lastExp = {status: "idle"};
 
 async function refresh() {
   try {
-    const [src, exp] = await Promise.all([
+    const [src, exp, drillState] = await Promise.all([
       fetch("/api/source").then(r => r.json()),
-      fetch("/api/experiment").then(r => r.json())]);
+      fetch("/api/experiment").then(r => r.json()),
+      fetch("/api/drill").then(r => r.json())]);
     renderSource(src);
     renderExp(exp, src);
+    renderDrill(drillState);
     lastExp = exp;
   } catch (e) { /* 下次轮询重试 */ }
 }
@@ -243,6 +303,100 @@ function renderGroup(g) {
   }
   return h + `</div>`;
 }
+
+// ------------------------------------------------ 源库写满恢复演练
+function drillBadge(st) {
+  if (st === "stored") return `<span class="badge b-stored">已入库</span>`;
+  if (st === "pending") return `<span class="badge b-pending">待补</span>`;
+  return esc(st);
+}
+
+function showDrillMsg(text, kind) {
+  const el = $("drill-msg");
+  el.style.display = "block";
+  el.className = kind || "";
+  el.textContent = text;
+}
+
+function renderDrill(d) {
+  const limitTxt = d.max_pages_unlimited ? "不限" : d.max_pages;
+  const remainTxt = d.pages_remaining == null ? "—" : d.pages_remaining;
+  $("drill-limit-info").innerHTML =
+    `当前页限 <b>${limitTxt}</b> · 源库当前 <b>${d.current_pages}</b> 页` +
+    ` · 剩余可写 <b>${remainTxt}</b> 页` +
+    ` · 自动追加 被挡/尝试 <b>${d.appender.blocked}/${d.appender.total}</b>`;
+  $("drill-pending-count").textContent = d.pending_count;
+
+  if (!d.pending || !d.pending.length) {
+    $("drill-pending").innerHTML = `<span class="muted">无待补</span>`;
+  } else {
+    $("drill-pending").innerHTML =
+      `<table><tr><th>顺序</th><th>投递号</th><th>设备号</th><th>级别</th><th>正文</th><th>受理时间</th><th>上次原因</th></tr>` +
+      d.pending.map(p => `<tr><td>${p.seq}</td><td class="mono">${esc(p.delivery_id)}</td>` +
+        `<td class="mono">${esc(p.device_id)}</td><td>${esc(p.level)}</td>` +
+        `<td>${esc(p.message)}</td><td>${fmtTime(p.created_ts)}</td>` +
+        `<td class="muted">${esc(p.last_error || "—")}</td></tr>`).join("") + `</table>`;
+  }
+
+  if (!d.recent || !d.recent.length) {
+    $("drill-recent").innerHTML = `<span class="muted">暂无投递</span>`;
+  } else {
+    $("drill-recent").innerHTML =
+      `<table><tr><th>顺序</th><th>投递号</th><th>设备号</th><th>级别</th><th>正文</th>` +
+      `<th>状态</th><th>告警 id</th><th>受理/入库时间</th></tr>` +
+      d.recent.map(p => `<tr><td>${p.seq}</td><td class="mono">${esc(p.delivery_id)}</td>` +
+        `<td class="mono">${esc(p.device_id)}</td><td>${esc(p.level)}</td>` +
+        `<td>${esc(p.message)}</td>` +
+        `<td>${drillBadge(p.status)}</td>` +
+        `<td class="mono">${p.alarm_id == null ? "—" : p.alarm_id}</td>` +
+        `<td>${fmtTime(p.stored_ts || p.created_ts)}</td></tr>`).join("") + `</table>`;
+  }
+  $("btn-drill-replay").disabled = d.pending_count === 0 || d.replay_running;
+}
+
+$("btn-drill-limit").onclick = async () => {
+  const v = $("drill-limit").value;
+  const r = await fetch("/api/drill/max_pages", {method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({max_pages: v === "" ? 0 : +v})});
+  const j = await r.json();
+  if (j.ok) showDrillMsg(`页限已设置为 ${j.max_pages === 0 ? "不限" : j.max_pages} 页（当前源库 ${j.current_pages} 页）`, "ok");
+  else showDrillMsg("设置失败：" + (j.error || r.status), "err");
+  refresh();
+};
+
+$("btn-drill-deliver").onclick = async () => {
+  const body = {
+    delivery_id: $("dlv-id").value.trim(),
+    device_id: $("dlv-device").value.trim(),
+    level: $("dlv-level").value,
+    message: $("dlv-message").value
+  };
+  const r = await fetch("/api/drill/deliver", {method: "POST",
+    headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  const j = await r.json();
+  if (!j.ok) {
+    showDrillMsg("投递被拒：" + (j.error || r.status), "err");
+  } else if (j.stored) {
+    showDrillMsg(`已入库：投递号 ${body.delivery_id} → 告警 id ${j.delivery.alarm_id}（源库已提交，每号仅一次）`, "ok");
+  } else {
+    showDrillMsg(`SQLITE_FULL：整条告警留作待补，排在队列末尾（顺序 #${j.delivery.seq}）；放宽页限后点"补写"`, "warn");
+  }
+  refresh();
+};
+
+$("btn-drill-replay").onclick = async () => {
+  const r = await fetch("/api/drill/replay", {method: "POST"});
+  const j = await r.json();
+  if (j.ok) {
+    showDrillMsg(`补写完成：本次入库 ${j.replayed} 条，剩余待补 ${j.remaining} 条`, "ok");
+  } else if (j.stopped) {
+    showDrillMsg(`补写中止：已入库 ${j.replayed || 0} 条；队首仍写不进（SQLITE_FULL），剩余 ${j.remaining} 条继续待补。\n${j.reason || j.error || ""}`, "warn");
+  } else {
+    showDrillMsg("补写失败：" + (j.error || r.status), "err");
+  }
+  refresh();
+};
 
 refresh();
 setInterval(refresh, 1000);

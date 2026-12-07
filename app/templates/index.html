@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>设备告警库 · 索引试验台</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bd:#d8dee4; --bg:#f6f8fa; --ok:#1a7f37; --bad:#cf222e;
+          --run:#0969da; --pause:#bf8700; --muted:#57606a; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+         margin: 0; background: var(--bg); color: #1f2328; font-size: 14px; }
+  header { background: #24292f; color: #fff; padding: 12px 20px; }
+  header h1 { margin: 0; font-size: 17px; font-weight: 600; }
+  main { max-width: 1180px; margin: 16px auto; padding: 0 16px; }
+  section { background: #fff; border: 1px solid var(--bd); border-radius: 8px;
+            padding: 14px 16px; margin-bottom: 14px; }
+  h2 { font-size: 15px; margin: 0 0 10px; }
+  h3 { font-size: 13.5px; margin: 12px 0 6px; }
+  .grid { display: flex; flex-wrap: wrap; gap: 8px 22px; align-items: center; }
+  .stat { color: var(--muted); } .stat b { color: #1f2328; font-family: ui-monospace, monospace; }
+  button { border: 1px solid var(--bd); background: #f6f8fa; border-radius: 6px;
+           padding: 5px 14px; cursor: pointer; font-size: 13px; }
+  button:hover { background: #eaeef2; }
+  button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  button.primary:hover { background: #1a5fd0; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  input[type=number] { width: 90px; padding: 3px 6px; border: 1px solid var(--bd);
+                       border-radius: 6px; font-family: ui-monospace, monospace; }
+  label { user-select: none; }
+  table { border-collapse: collapse; width: 100%; margin-top: 6px; }
+  th, td { border: 1px solid var(--bd); padding: 4px 8px; text-align: left;
+           font-size: 12.5px; vertical-align: top; }
+  th { background: #f6f8fa; white-space: nowrap; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .badge { display: inline-block; padding: 1px 9px; border-radius: 10px;
+           font-size: 12px; color: #fff; }
+  .b-run { background: var(--run); } .b-pause { background: var(--pause); }
+  .b-done { background: var(--ok); } .b-fail, .b-error { background: var(--bad); }
+  .b-idle { background: var(--muted); }
+  .card { border: 1px solid var(--bd); border-radius: 8px; padding: 10px 12px;
+          margin-top: 10px; }
+  .card.failed { border-color: var(--bad); background: #fff8f8; }
+  .card.done { border-color: #b7dfc0; }
+  .plan { color: var(--muted); font-size: 12px; white-space: pre-wrap; }
+  .fail-reason { color: var(--bad); font-weight: 600; }
+  .ok-text { color: var(--ok); font-weight: 600; }
+  .muted { color: var(--muted); }
+  #cp-result { margin-top: 8px; padding: 6px 10px; background: #f6f8fa;
+               border: 1px solid var(--bd); border-radius: 6px; display: none; }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  fieldset { border: 1px solid var(--bd); border-radius: 8px; margin: 0 0 8px; }
+  legend { font-size: 12.5px; color: var(--muted); padding: 0 6px; }
+</style>
+</head>
+<body>
+<header><h1>设备告警库 · 索引试验台（Flask + SQLite / WAL）</h1></header>
+<main>
+
+<section>
+  <h2>源库状态 <span class="muted" style="font-weight:normal;font-size:12px">（后台每 0.5s 追加告警，自动刷新）</span></h2>
+  <div class="grid" id="src-stats">加载中…</div>
+  <div class="grid" style="margin-top:10px">
+    <button id="btn-checkpoint">WAL 截断 (checkpoint TRUNCATE)</button>
+    <span class="muted" style="font-size:12px">返回 SQLite 原始状态 (busy, log, checkpointed)</span>
+  </div>
+  <div id="cp-result" class="mono"></div>
+</section>
+
+<section>
+  <h2>新建索引试验</h2>
+  <fieldset>
+    <legend>选择索引组（基准组始终运行，不建新索引）</legend>
+    <div class="grid">
+      <label><input type="checkbox" id="g-device" checked> (设备号, 时间) 索引</label>
+      <label><input type="checkbox" id="g-level" checked> (告警级别, 时间) 索引</label>
+      <label><input type="checkbox" id="g-both"> 两者并存</label>
+    </div>
+  </fieldset>
+  <fieldset>
+    <legend>各试验库最大页数（0 = 不限；1 页 = <span id="page-size">4096</span> 字节）</legend>
+    <div class="grid">
+      <label>基准 <input type="number" id="mp-baseline" value="2000" min="0"></label>
+      <label>(设备号,时间) <input type="number" id="mp-device" value="2000" min="0"></label>
+      <label>(级别,时间) <input type="number" id="mp-level" value="2000" min="0"></label>
+      <label>并存 <input type="number" id="mp-both" value="2000" min="0"></label>
+    </div>
+  </fieldset>
+  <div class="grid">
+    <label><input type="checkbox" id="pause-between"> 每组完成后自动暂停</label>
+    <button class="primary" id="btn-start">开始试验</button>
+    <button id="btn-pause" disabled>暂停</button>
+    <button id="btn-resume" disabled>继续</button>
+  </div>
+  <div class="hint">说明：基准与各组均从开场同一已提交快照起步；暂停在组边界生效，暂停期间源库照常追加告警，可尝试 WAL 截断；
+    初始超限或建索引/插入超限的组报失败并清理副本，其余照跑；基准失败时不作一致性比较。</div>
+</section>
+
+<section>
+  <h2>试验状态</h2>
+  <div id="exp-summary" class="muted">尚未开始试验</div>
+  <div id="exp-groups"></div>
+</section>
+
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const fmtBytes = b => b == null ? "—" :
+  (b < 1024 ? b + " B" : b < 1048576 ? (b/1024).toFixed(1) + " KiB" : (b/1048576).toFixed(2) + " MiB");
+const fmtTime = t => t ? new Date(t*1000).toLocaleTimeString() : "—";
+const esc = s => String(s).replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+
+let lastExp = {status: "idle"};
+
+async function refresh() {
+  try {
+    const [src, exp] = await Promise.all([
+      fetch("/api/source").then(r => r.json()),
+      fetch("/api/experiment").then(r => r.json())]);
+    renderSource(src);
+    renderExp(exp, src);
+    lastExp = exp;
+  } catch (e) { /* 下次轮询重试 */ }
+}
+
+function renderSource(s) {
+  $("page-size").textContent = s.page_size;
+  $("src-stats").innerHTML =
+    `<span class="stat">告警总数 <b>${s.alarms}</b></span>` +
+    `<span class="stat">journal_mode <b>${esc(s.journal_mode)}</b></span>` +
+    `<span class="stat">页数 <b>${s.page_count}</b> × ${s.page_size}B</span>` +
+    `<span class="stat">库文件 <b>${fmtBytes(s.db_bytes)}</b></span>` +
+    `<span class="stat">WAL 大小 <b>${fmtBytes(s.wal_bytes)}</b></span>` +
+    `<span class="stat">刷新于 <b>${fmtTime(s.time)}</b></span>`;
+}
+
+$("btn-checkpoint").onclick = async () => {
+  const r = await fetch("/api/source/checkpoint", {method: "POST"}).then(r => r.json());
+  const el = $("cp-result");
+  el.style.display = "block";
+  el.innerHTML = `探测(PASSIVE) → busy=<b>${r.probe.busy}</b>, 日志帧=<b>${r.probe.log_frames}</b>, ` +
+    `已回写帧=<b>${r.probe.checkpointed_frames}</b><br>` +
+    `wal_checkpoint(TRUNCATE) → busy=<b>${r.busy}</b>（截断成功后 SQLite 重置 WAL 头，帧计数归零）<br>` +
+    `WAL 大小: <b>${fmtBytes(r.wal_bytes_before)} → ${fmtBytes(r.wal_bytes_after)}</b>`;
+  refresh();
+};
+
+$("btn-start").onclick = async () => {
+  const body = {
+    groups: {device: $("g-device").checked, level: $("g-level").checked, both: $("g-both").checked},
+    max_pages: {baseline: +$("mp-baseline").value || 0, device: +$("mp-device").value || 0,
+                level: +$("mp-level").value || 0, both: +$("mp-both").value || 0},
+    pause_between: $("pause-between").checked
+  };
+  const r = await fetch("/api/experiment/start", {method: "POST",
+    headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  const j = await r.json();
+  if (!j.ok) alert("启动失败：" + (j.error || r.status));
+  refresh();
+};
+$("btn-pause").onclick = () => fetch("/api/experiment/pause", {method: "POST"}).then(refresh);
+$("btn-resume").onclick = () => fetch("/api/experiment/resume", {method: "POST"}).then(refresh);
+
+function badge(st) {
+  const map = {running: ["b-run", "运行中"], paused: ["b-pause", "已暂停"],
+               done: ["b-done", "完成"], failed: ["b-fail", "失败"],
+               error: ["b-error", "错误"], idle: ["b-idle", "空闲"]};
+  const [cls, txt] = map[st] || ["b-idle", st];
+  return `<span class="badge ${cls}">${txt}</span>`;
+}
+
+function renderExp(e, src) {
+  const running = e.status === "running" || e.status === "paused";
+  $("btn-start").disabled = running;
+  $("btn-pause").disabled = !(e.status === "running");
+  $("btn-resume").disabled = !(e.status === "paused" || (running && e.pause_requested));
+  if (e.status === "idle") {
+    $("exp-summary").textContent = "尚未开始试验";
+    $("exp-groups").innerHTML = "";
+    return;
+  }
+  let html = `<div class="grid">` +
+    `<span class="stat">状态 ${badge(e.status)}</span>` +
+    `<span class="stat">试验 <b class="mono">${esc(e.id)}</b></span>` +
+    `<span class="stat">开始 <b>${fmtTime(e.started_at)}</b></span>`;
+  if (e.finished_at) html += `<span class="stat">结束 <b>${fmtTime(e.finished_at)}</b></span>`;
+  if (e.snapshot) html += `<span class="stat">开场快照 <b>${e.snapshot.rows}</b> 行，` +
+    `ts ∈ [${e.snapshot.min_ts}, ${e.snapshot.max_ts}]</span>`;
+  html += `<span class="stat">试验文件峰值(含基准快照) <b>${fmtBytes(e.peak_bytes)}</b></span>` +
+    `<span class="stat">当前 <b>${fmtBytes(e.bytes_now)}</b></span>` +
+    `<span class="stat">源 WAL 大小 <b>${fmtBytes(src.wal_bytes)}</b></span>`;
+  if (e.src_wal_bytes_at_finish != null)
+    html += `<span class="stat">结束时源 WAL <b>${fmtBytes(e.src_wal_bytes_at_finish)}</b></span>`;
+  html += `</div>`;
+  if (e.error) html += `<div class="fail-reason">引擎错误：${esc(e.error)}</div>`;
+  if (e.groups && e.groups.length && !e.baseline_ok &&
+      e.groups.some(g => g.key === "baseline" && g.status === "failed"))
+    html += `<div class="fail-reason">基准失败：各组结果不作一致性比较</div>`;
+  $("exp-summary").innerHTML = html;
+  $("exp-groups").innerHTML = (e.groups || []).map(renderGroup).join("");
+}
+
+function renderGroup(g) {
+  const cls = g.status === "failed" ? "failed" : (g.status === "done" ? "done" : "");
+  let h = `<div class="card ${cls}"><div class="grid">` +
+    `<b>${esc(g.title)}</b> ${badge(g.status)}` +
+    `<span class="stat">初始页数 <b>${g.initial_pages ?? "—"}</b></span>` +
+    `<span class="stat">页数上限 <b>${g.max_pages || "不限"}</b></span>`;
+  if (g.status === "done") {
+    h += `<span class="stat">读耗时 <b>${g.read_ms} ms</b></span>` +
+         `<span class="stat">写耗时 <b>${g.write_ms} ms</b></span>`;
+    const qs = g.ops.filter(o => o.kind === "query");
+    if (g.key === "baseline") {
+      h += `<span class="ok-text">基准结果已记录（${qs.length} 条查询）</span>`;
+    } else if (qs.some(o => o.match === true)) {
+      h += `<span class="ok-text">一致性：${qs.filter(o=>o.match===true).length}/${qs.length} 条查询与基准一致 ✓</span>`;
+    } else {
+      h += `<span class="muted">一致性：未比较（基准失败）</span>`;
+    }
+  }
+  h += `</div>`;
+  if (g.fail_reason) h += `<div class="fail-reason">✗ ${esc(g.fail_reason)}（副本已清理）</div>`;
+  if (g.indexes && g.indexes.length) {
+    h += `<h3>索引</h3><table><tr><th>名称</th><th>占用页数</th><th>占用字节</th><th>建索引耗时</th><th>统计来源</th></tr>` +
+      g.indexes.map(ix => `<tr><td class="mono">${esc(ix.name)}</td><td>${ix.pages}</td>` +
+        `<td>${ix.bytes == null ? "—" : fmtBytes(ix.bytes)}</td>` +
+        `<td>${ix.build_ms} ms</td><td>${esc(ix.pages_source)}</td></tr>`).join("") + `</table>`;
+  }
+  if (g.ops && g.ops.length) {
+    h += `<h3>固定序列执行明细（${g.ops.length} 步）</h3>` +
+      `<table><tr><th>#</th><th>操作</th><th>类型</th><th>行数</th><th>耗时</th><th>执行计划 / 一致性</th></tr>` +
+      g.ops.map(o => {
+        let tail;
+        if (o.kind === "query") {
+          const m = o.match === true ? ' <span class="ok-text">✓ 与基准一致</span>'
+                  : o.match === false ? ' <span class="fail-reason">✗ 与基准不一致</span>' : "";
+          tail = `<div class="plan mono">${o.plan.map(esc).join("\n")}</div>${m}`;
+        } else tail = `<span class="muted">INSERT ${o.rows} 行 + COMMIT</span>`;
+        return `<tr><td>${o.seq}</td><td>${esc(o.name)}</td>` +
+          `<td>${o.kind === "query" ? "查询" : "插入"}</td><td>${o.rows}</td>` +
+          `<td class="mono">${o.ms} ms</td><td>${tail}</td></tr>`;
+      }).join("") + `</table>`;
+  }
+  return h + `</div>`;
+}
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
